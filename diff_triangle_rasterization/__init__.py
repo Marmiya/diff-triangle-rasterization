@@ -105,23 +105,23 @@ class _RasterizeTriangles(torch.autograd.Function):
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                num_rendered, color, depth, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending = _C.rasterize_triangles(*args)
+                num_rendered, color, depth, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending, total_alpha_per_triangle = _C.rasterize_triangles(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_fw.dump")
                 print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
                 raise ex
         else:
-            num_rendered, color, depth, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending = _C.rasterize_triangles(*args)
+            num_rendered, color, depth, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending, total_alpha_per_triangle = _C.rasterize_triangles(*args)
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         ctx.number_of_points = number_of_points
         ctx.save_for_backward(triangles_points, sigma, num_points_per_triangle, cumsum_of_points_per_triangle, colors_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
-        return color, radii, scaling, density_factor, depth, max_blending
+        return color, radii, scaling, density_factor, depth, max_blending, total_alpha_per_triangle, geomBuffer, binningBuffer
 
     @staticmethod
-    def backward(ctx, grad_out_color, _, __, ___, grad_depth, _____):
+    def backward(ctx, grad_out_color, _, __, ___, grad_depth, _____, ______, _______, ________):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
@@ -210,23 +210,23 @@ class TriangleRasterizer(nn.Module):
         self.raster_settings = raster_settings
 
     def markVisible(self, positions):
-        # Mark visible points (based on frustum culling for camera) with a boolean 
+        # Mark visible points (based on frustum culling for camera) with a boolean
         with torch.no_grad():
             raster_settings = self.raster_settings
             visible = _C.mark_visible(
                 positions,
                 raster_settings.viewmatrix,
                 raster_settings.projmatrix)
-            
+
         return visible
 
     def forward(self, triangles_points, sigma, num_points_per_triangle, cumsum_of_points_per_triangle, number_of_points, opacities, means2D, scaling, density_factor,  shs = None, colors_precomp = None):
-        
+
         raster_settings = self.raster_settings
 
         if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
             raise Exception('Please provide excatly one of either SHs or precomputed colors!')
-        
+
         if shs is None:
             shs = torch.Tensor([])
         if colors_precomp is None:
@@ -245,5 +245,33 @@ class TriangleRasterizer(nn.Module):
             means2D,
             scaling,
             density_factor,
-            raster_settings, 
+            raster_settings,
         )
+
+def attribute_error(error_map, geomBuffer, binningBuffer, P, image_height, image_width):
+    """
+    Compute per-triangle error attribution for MAAR (Material-Aware Adaptive Refinement).
+
+    Args:
+        error_map: [H, W] tensor of per-pixel error values
+        geomBuffer: Geometry buffer from forward pass
+        binningBuffer: Binning buffer from forward pass
+        P: Number of triangles
+        image_height: Image height
+        image_width: Image width
+
+    Returns:
+        E_score: [P] tensor of per-triangle error attribution scores
+    """
+    with torch.no_grad():
+        weighted_error_sum, total_alpha_sum = _C.attribute_error(
+            error_map,
+            geomBuffer,
+            binningBuffer,
+            P,
+            image_height,
+            image_width
+        )
+
+        E_score = weighted_error_sum / (total_alpha_sum + 1e-8)
+        return E_score

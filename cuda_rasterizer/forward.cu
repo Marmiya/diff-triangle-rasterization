@@ -446,7 +446,9 @@
 	 const float* __restrict__ bg_color,
 	 float* __restrict__ out_color,
 	 float* __restrict__ out_others,
-	 float* __restrict__ max_blending)
+	 float* __restrict__ max_blending,
+	 float* __restrict__ total_alpha_per_triangle,
+	 int N_triangles)
  {
 	 // Identify current tile and associated min/max pixel range.
 	 auto block = cg::this_thread_block();
@@ -577,6 +579,10 @@
 			 float blending_weight = alpha * T;
 			 // Update the maximum blending weight in a thread-safe way
 			 atomicMax(((int*)max_blending) + j_id, *((int*)(&blending_weight)));
+			 // Accumulate total alpha per triangle (efficient: only [P] storage)
+			 if (total_alpha_per_triangle != nullptr) {
+			 	atomicAdd(total_alpha_per_triangle + j_id, blending_weight);
+			 }
 
 			 float A = 1-T;
 			 float m = far_n / (far_n - near_n) * (1 - near_n / collected_depths[j]);
@@ -644,7 +650,9 @@
 	 const float* bg_color,
 	 float* out_color,
 	 float* out_others,
-	float* max_blending)
+	 float* max_blending,
+	 float* total_alpha_per_triangle,
+	 int N_triangles)
  {
 	 renderCUDA<NUM_CHANNELS> << <grid, block >> > (
 		 ranges,
@@ -665,7 +673,9 @@
 		 bg_color,
 		 out_color,
 		 out_others,
-		 max_blending
+		 max_blending,
+		 total_alpha_per_triangle,
+		 N_triangles
 		 );
  }
  
@@ -741,3 +751,173 @@
 		 prefiltered
 		 );
  }
+
+template <uint32_t CHANNELS>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+attributeErrorCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	const float2* __restrict__ normals,
+	const float* __restrict__ offsets,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ sigma,
+	const int* __restrict__ num_points_per_triangle,
+	const int* __restrict__ cumsum_of_points_per_triangle,
+	const float4* __restrict__ conic_opacity,
+	const float* __restrict__ depths,
+	const float2* __restrict__ phi_center,
+	const float* __restrict__ error_map,
+	float* __restrict__ weighted_error_sum,
+	float* __restrict__ total_alpha_sum,
+	int N_triangles)
+{
+	auto block = cg::this_thread_block();
+	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	uint32_t pix_id = W * pix.y + pix.x;
+	float2 pixf = { (float)pix.x, (float)pix.y };
+
+	bool inside = pix.x < W && pix.y < H;
+	bool done = !inside;
+
+	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+	int toDo = range.y - range.x;
+
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	__shared__ float2 collected_normals[BLOCK_SIZE * MAX_NB_POINTS];
+	__shared__ float collected_offsets[BLOCK_SIZE * MAX_NB_POINTS];
+	__shared__ float collected_sigma[BLOCK_SIZE];
+	__shared__ float collected_depths[BLOCK_SIZE];
+	__shared__ float2 collected_xy[BLOCK_SIZE];
+	__shared__ float2 collected_phi_center[BLOCK_SIZE];
+
+	float T = 1.0f;
+	uint32_t contributor = 0;
+	uint32_t last_contributor = 0;
+
+	float error_value = inside ? error_map[pix_id] : 0.0f;
+
+	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	{
+		int num_done = __syncthreads_count(done);
+		if (num_done == BLOCK_SIZE)
+			break;
+
+		int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y)
+		{
+			int coll_id = point_list[range.x + progress];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+			collected_sigma[block.thread_rank()] = sigma[coll_id];
+			collected_depths[block.thread_rank()] = depths[coll_id];
+			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+			collected_phi_center[block.thread_rank()] = phi_center[coll_id];
+
+			int num_points = num_points_per_triangle[coll_id];
+			int cumsum = cumsum_of_points_per_triangle[coll_id];
+			for (int k = 0; k < num_points; k++)
+			{
+				collected_normals[block.thread_rank() * MAX_NB_POINTS + k] = normals[cumsum + k];
+				collected_offsets[block.thread_rank() * MAX_NB_POINTS + k] = offsets[cumsum + k];
+			}
+		}
+		block.sync();
+
+		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		{
+			contributor++;
+
+			int global_id = collected_id[j];
+			int j_id = global_id;
+			float4 con_o = collected_conic_opacity[j];
+			float sigma_val = collected_sigma[j];
+			float2 xy = collected_xy[j];
+			float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+
+			float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+			if (power > 0.0f)
+				continue;
+
+			int num_points = num_points_per_triangle[j_id];
+			float2 phi_c = collected_phi_center[j];
+			float min_distance = 1e10;
+
+			for (int k = 0; k < num_points; k++)
+			{
+				float2 normal = collected_normals[j * MAX_NB_POINTS + k];
+				float offset = collected_offsets[j * MAX_NB_POINTS + k];
+				float distance = d.x * normal.x + d.y * normal.y + offset;
+				min_distance = min(min_distance, abs(distance));
+			}
+
+			float window_weight = exp(-min_distance * min_distance / (2.0f * sigma_val * sigma_val));
+			float gauss_weight = exp(power);
+			float alpha = min(0.99f, con_o.w * gauss_weight * window_weight);
+
+			if (alpha < 1.0f / 255.0f)
+				continue;
+
+			float test_T = T * (1 - alpha);
+			if (test_T < 0.0001f)
+			{
+				done = true;
+				continue;
+			}
+
+			float blending_weight = alpha * T;
+
+			if (weighted_error_sum != nullptr && total_alpha_sum != nullptr)
+			{
+				atomicAdd(weighted_error_sum + j_id, blending_weight * error_value);
+				atomicAdd(total_alpha_sum + j_id, blending_weight);
+			}
+
+			T = test_T;
+		}
+	}
+}
+
+void FORWARD::attributeError(
+	const dim3 grid, dim3 block,
+	const uint2* ranges,
+	const uint32_t* point_list,
+	int W, int H,
+	const float2* normals,
+	const float* offsets,
+	const float2* points_xy_image,
+	const float* sigma,
+	const int* num_points_per_triangle,
+	const int* cumsum_of_points_per_triangle,
+	const float4* conic_opacity,
+	const float* depths,
+	const float2* phi_center,
+	const float* error_map,
+	float* weighted_error_sum,
+	float* total_alpha_sum,
+	int N_triangles)
+{
+	attributeErrorCUDA<NUM_CHANNELS> << <grid, block >> > (
+		ranges,
+		point_list,
+		W, H,
+		normals,
+		offsets,
+		points_xy_image,
+		sigma,
+		num_points_per_triangle,
+		cumsum_of_points_per_triangle,
+		conic_opacity,
+		depths,
+		phi_center,
+		error_map,
+		weighted_error_sum,
+		total_alpha_sum,
+		N_triangles
+	);
+}

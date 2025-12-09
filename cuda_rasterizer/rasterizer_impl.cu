@@ -240,6 +240,8 @@
 	 float* out_color,
 	 float* out_others,
 	 float* max_blending,
+	 float* weighted_error_per_triangle,
+	 float* total_alpha_per_triangle,
 	 int* radii,
 	 bool debug)
  {
@@ -377,7 +379,10 @@
 		 background,
 		 out_color,
 		 out_others,
-		 max_blending), debug)
+		 max_blending,
+		 weighted_error_per_triangle,
+		 total_alpha_per_triangle,
+		 P), debug)
  
 	 return num_rendered;
  }
@@ -502,4 +507,39 @@
 		 dL_dcolor,
 		 dL_dsh,
 		 dL_dsigma_factor), debug)
+ }
+
+void CudaRasterizer::Rasterizer::attributeError(
+	char* geom_buffer,
+	char* binning_buffer,
+	const int P,
+	const int width, int height,
+	const float* error_map,
+	float* weighted_error_sum,
+	float* total_alpha_sum)
+{
+	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P, 0);
+	BinningState binningState = BinningState::fromChunk(binning_buffer, P);
+
+	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	const dim3 block(BLOCK_X, BLOCK_Y, 1);
+
+	FORWARD::attributeError(
+		tile_grid, block,
+		binningState.ranges,
+		binningState.point_list,
+		width, height,
+		geomState.normals,
+		geomState.offsets,
+		geomState.means2D,
+		nullptr,
+		nullptr,
+		nullptr,
+		geomState.conic_opacity,
+		geomState.depths,
+		geomState.phi_center,
+		error_map,
+		weighted_error_sum,
+		total_alpha_sum,
+		P);
  }
