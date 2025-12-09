@@ -26,7 +26,7 @@
  #include <tuple>
  #include <string>
 	
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizetrianglesCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& triangles_points,
@@ -86,3 +86,11 @@ std::tuple<torch::Tensor, torch::Tensor> ComputeRelocationCUDA(
 	torch::Tensor& N,
 	torch::Tensor& binoms,
 	const int n_max);
+
+std::tuple<torch::Tensor, torch::Tensor> AttributeErrorCUDA(
+	const torch::Tensor& error_map,
+	const torch::Tensor& geomBuffer,
+	const torch::Tensor& binningBuffer,
+	const int P,
+	const int image_height,
+	const int image_width);

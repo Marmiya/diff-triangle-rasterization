@@ -45,7 +45,7 @@ std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
     return lambda;
 }
 
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizetrianglesCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& triangles_points,
@@ -69,8 +69,8 @@ RasterizetrianglesCUDA(
 	const bool prefiltered,
 	const bool debug)
 {
-    
-  const int P = number_of_points;
+  // P = number of triangles (NOT points)
+  const int P = triangles_points.size(0);
   const int H = image_height;
   const int W = image_width;
 
@@ -91,6 +91,11 @@ RasterizetrianglesCUDA(
 
   torch::Tensor out_others = torch::full({3+3+1, H, W}, 0.0, float_opts);
   torch::Tensor max_blending = torch::full({P}, 0.0, float_opts);
+
+  // Efficient MAAR: only accumulate total_alpha per triangle
+  // Storage: [P] = 6M × 4 bytes = 24 MB (vs 24.7 TB for [P,H,W])
+  // E_score computation done in Python using this + error_map
+  torch::Tensor total_alpha_per_triangle = torch::zeros({P}, float_opts);
 
 
 
@@ -118,11 +123,11 @@ RasterizetrianglesCUDA(
 		cumsum_of_points_per_triangle.contiguous().data_ptr<int>(),
 		total_nb_points,
 		sh.contiguous().data_ptr<float>(),
-		colors.contiguous().data_ptr<float>(), 
-		opacity.contiguous().data_ptr<float>(), 
-		scaling.contiguous().data_ptr<float>(), 
-		density_factor.contiguous().data_ptr<float>(), 
-		viewmatrix.contiguous().data_ptr<float>(), 
+		colors.contiguous().data_ptr<float>(),
+		opacity.contiguous().data_ptr<float>(),
+		scaling.contiguous().data_ptr<float>(),
+		density_factor.contiguous().data_ptr<float>(),
+		viewmatrix.contiguous().data_ptr<float>(),
 		projmatrix.contiguous().data_ptr<float>(),
 		campos.contiguous().data_ptr<float>(),
 		tan_fovx,
@@ -131,10 +136,11 @@ RasterizetrianglesCUDA(
 		out_color.contiguous().data_ptr<float>(),
 		out_others.contiguous().data_ptr<float>(),
 		max_blending.contiguous().data_ptr<float>(),
+		total_alpha_per_triangle.contiguous().data_ptr<float>(),
 		radii.contiguous().data_ptr<int>(),
 		debug);
   }
-  return std::make_tuple(rendered, out_color, out_others, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending);
+  return std::make_tuple(rendered, out_color, out_others, radii, geomBuffer, binningBuffer, imgBuffer, scaling, density_factor, max_blending, total_alpha_per_triangle);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -282,4 +288,35 @@ std::tuple<torch::Tensor, torch::Tensor> ComputeRelocationCUDA(
 
 	return std::make_tuple(final_opacity, final_scale);
 
+}
+
+std::tuple<torch::Tensor, torch::Tensor> AttributeErrorCUDA(
+	const torch::Tensor& error_map,
+	const torch::Tensor& geomBuffer,
+	const torch::Tensor& binningBuffer,
+	const int P,
+	const int image_height,
+	const int image_width)
+{
+	const int H = image_height;
+	const int W = image_width;
+
+	auto float_opts = error_map.options().dtype(torch::kFloat32);
+
+	torch::Tensor weighted_error_sum = torch::zeros({P}, float_opts);
+	torch::Tensor total_alpha_sum = torch::zeros({P}, float_opts);
+
+	if(P != 0)
+	{
+		CudaRasterizer::Rasterizer::attributeError(
+			reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
+			reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
+			P,
+			W, H,
+			error_map.contiguous().data_ptr<float>(),
+			weighted_error_sum.contiguous().data_ptr<float>(),
+			total_alpha_sum.contiguous().data_ptr<float>());
+	}
+
+	return std::make_tuple(weighted_error_sum, total_alpha_sum);
 }

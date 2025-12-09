@@ -28,4 +28,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rasterize_triangles_backward", &RasterizetrianglesBackwardCUDA);
   m.def("mark_visible", &markVisible);
   m.def("compute_relocation", &ComputeRelocationCUDA);
+  m.def("attribute_error", &AttributeErrorCUDA);
 }

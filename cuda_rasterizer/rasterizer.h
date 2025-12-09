@@ -64,6 +64,8 @@ namespace CudaRasterizer
 			float* out_color,
 			float* out_others,
 			float* max_blending,
+			float* weighted_error_per_triangle,
+			float* total_alpha_per_triangle,
 			int* radii = nullptr,
 			bool debug = false);
 
@@ -102,6 +104,15 @@ namespace CudaRasterizer
 			float* dL_dsh,
 			float* dL_dsigma_factor,
 			bool debug);
+
+		static void attributeError(
+			char* geom_buffer,
+			char* binning_buffer,
+			const int P,
+			const int width, int height,
+			const float* error_map,
+			float* weighted_error_sum,
+			float* total_alpha_sum);
 	};
 };
 

@@ -87,8 +87,30 @@
 		 uint32_t* n_contrib,
 		 const float* bg_color,
 		 float* out_color,
-		 float* out_others, 
-		 float* max_blending);
+		 float* out_others,
+		 float* max_blending,
+		 float* total_alpha_per_triangle,
+		 int N_triangles);
+
+	// Error attribution for MAAR (Material-Aware Adaptive Refinement)
+	void attributeError(
+		const dim3 grid, dim3 block,
+		const uint2* ranges,
+		const uint32_t* point_list,
+		int W, int H,
+		const float2* normals,
+		const float* offsets,
+		const float2* points_xy_image,
+		const float* sigma,
+		const int* num_points_per_triangle,
+		const int* cumsum_of_points_per_triangle,
+		const float4* conic_opacity,
+		const float* depths,
+		const float2* phi_center,
+		const float* error_map,
+		float* weighted_error_sum,
+		float* total_alpha_sum,
+		int N_triangles);
  }
  
  
